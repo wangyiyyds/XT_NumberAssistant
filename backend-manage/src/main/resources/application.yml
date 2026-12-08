@@ -8,10 +8,26 @@ spring:
   profiles:
     # 默认开发环境，启动时可用 --spring.profiles.active=prod 覆盖
     active: dev
+  # Spring AI 自动装配全部排除：评测流水线的两套 ChatClient（deepseek 答题 / qwen 评审）
+  # 在 EvaluationAiConfig 中手动构建；不排除的话自动装配会因缺少 spring.ai.openai.api-key 启动失败
+  autoconfigure:
+    exclude:
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiChatAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiEmbeddingAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiImageAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiAudioSpeechAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiAudioTranscriptionAutoConfiguration
+      - org.springframework.ai.model.openai.autoconfigure.OpenAiModerationAutoConfiguration
+      - org.springframework.ai.model.chat.client.autoconfigure.ChatClientAutoConfiguration
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
   jackson:
     default-property-inclusion: non_null
+  servlet:
+    multipart:
+      # 评测题目 Excel 批量导入，默认 1MB 不够用
+      max-file-size: 10MB
+      max-request-size: 10MB
 
 mybatis-plus:
   configuration:
@@ -27,6 +43,19 @@ app:
     expire-hours: 168
   balance:
     start: 100000   # 管理端新增用户的初始积分，与客户端一致
+  # 提示词评测流水线：answer=deepseek 答题，judge=DashScope qwen 评审（OpenAI 兼容协议）
+  # 密钥一律来自环境变量，缺省为空串保证应用能正常启动；发起评测时由 Service 校验并快速失败
+  evaluation:
+    answer:
+      api-key: ${DEEPSEEK_API_KEY:}
+      base-url: https://api.deepseek.com
+      model: deepseek-chat
+    judge:
+      api-key: ${DASHSCOPE_API_KEY:}
+      base-url: https://dashscope.aliyuncs.com/compatible-mode
+      model: qwen-plus
+      temperature: 0.1
+    pass-score: 55
 
 # swagger-ui 路径（是否启用由 profile 控制）
 springdoc:

@@ -21,7 +21,21 @@
         <java.version>17</java.version>
         <mybatis-plus.version>3.5.9</mybatis-plus.version>
         <mapstruct.version>1.5.5.Final</mapstruct.version>
+        <spring-ai.version>1.1.3</spring-ai.version>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Spring AI BOM：统一管理 spring-ai-* 依赖版本，与 backend 模块保持一致 -->
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>
@@ -71,6 +85,20 @@
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
             <version>2.3.0</version>
+        </dependency>
+        <!-- Apache POI：解析前端上传的评测题目 Excel（.xls/.xlsx） -->
+        <dependency>
+            <groupId>org.apache.poi</groupId>
+            <artifactId>poi-ooxml</artifactId>
+            <version>5.2.5</version>
+        </dependency>
+        <!-- Spring AI OpenAI 兼容 starter：提示词评测流水线用，
+             deepseek（答题）与 DashScope qwen（评审）都是 OpenAI 协议，
+             只引这一个 starter，两套 ChatClient 在 EvaluationAiConfig 手动构建；
+             自动装配已在 application.yml 中排除 -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-openai</artifactId>
         </dependency>
     </dependencies>
 

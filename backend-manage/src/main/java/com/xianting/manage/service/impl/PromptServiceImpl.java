@@ -1,22 +1,51 @@
 package com.xianting.manage.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.xianting.manage.common.ApiException;
+import com.xianting.manage.common.PageResult;
 import com.xianting.manage.converter.PromptConverter;
+import com.xianting.manage.converter.PromptEvaluationConverter;
+import com.xianting.manage.dto.EvaluationBatchAddResultDto;
+import com.xianting.manage.dto.EvaluationBatchCreateRequest;
+import com.xianting.manage.dto.EvaluationCreateRequest;
+import com.xianting.manage.dto.EvaluationSaveRequest;
 import com.xianting.manage.dto.PromptDetailDto;
 import com.xianting.manage.dto.PromptDto;
+import com.xianting.manage.dto.PromptEvaluationDto;
+import com.xianting.manage.dto.PromptQuestionImportOutputDto;
 import com.xianting.manage.dto.PromptSaveRequest;
 import com.xianting.manage.entity.Agent;
 import com.xianting.manage.entity.Prompt;
+import com.xianting.manage.entity.PromptEvaluationQuestion;
 import com.xianting.manage.mapper.PromptMapper;
 import com.xianting.manage.repository.AgentRepository;
+import com.xianting.manage.repository.PromptEvaluationQuestionRepository;
 import com.xianting.manage.repository.PromptRepository;
 import com.xianting.manage.service.PromptService;
+import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellType;
+import org.apache.poi.ss.usermodel.DateUtil;
+import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.usermodel.Workbook;
+import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,13 +69,19 @@ public class PromptServiceImpl implements PromptService {
     private final PromptMapper promptMapper;
     private final AgentRepository agentRepository;
     private final PromptConverter promptConverter;
+    private final PromptEvaluationQuestionRepository evaluationRepository;
+    private final PromptEvaluationConverter evaluationConverter;
 
     public PromptServiceImpl(PromptRepository promptRepository, PromptMapper promptMapper,
-                             AgentRepository agentRepository, PromptConverter promptConverter) {
+                             AgentRepository agentRepository, PromptConverter promptConverter,
+                             PromptEvaluationQuestionRepository evaluationRepository,
+                             PromptEvaluationConverter evaluationConverter) {
         this.promptRepository = promptRepository;
         this.promptMapper = promptMapper;
         this.agentRepository = agentRepository;
         this.promptConverter = promptConverter;
+        this.evaluationRepository = evaluationRepository;
+        this.evaluationConverter = evaluationConverter;
     }
 
     @Override
@@ -177,6 +212,333 @@ public class PromptServiceImpl implements PromptService {
         next.setUpdatedBy(adminUsername);
         promptRepository.save(next);
         return detail(next.getPublicId());
+    }
+
+    @Override
+    public PageResult<PromptEvaluationDto> getEvaluationByPage(String agentPublicId, long page, long size,
+                                                               String keyword) {
+        Agent agent = requireAgent(agentPublicId);
+        Page<PromptEvaluationQuestion> p = evaluationRepository.pageByConditions(
+                page, size, agent.getId(), keyword);
+        List<PromptEvaluationDto> rows = p.getRecords().stream()
+                .map(q -> evaluationConverter.toDto(q, agent.getPublicId()))
+                .toList();
+        return PageResult.of(p, rows);
+    }
+
+    @Override
+    public PromptEvaluationDto addEvaluation(String agentPublicId, EvaluationCreateRequest request) {
+        Agent agent = requireAgent(agentPublicId);
+        String question = request.getQuestion().trim();
+        // question 是黄金数据集的业务自然键，同智能体下不允许重复
+        if (evaluationRepository.findByAgentIdAndQuestion(agent.getId(), question) != null) {
+            throw new ApiException(409, "该问题已存在，请直接编辑原记录");
+        }
+        PromptEvaluationQuestion q = new PromptEvaluationQuestion();
+        q.setAgentId(agent.getId());
+        q.setQuestion(question);
+        q.setExpectedAnswer(request.getExpectedAnswer());
+        q.setCategory(request.getCategory());
+        q.setSource("manual");
+        q.setEnabled(request.getEnabled() == null || request.getEnabled());
+        LocalDateTime now = LocalDateTime.now();
+        q.setCreateAt(now);
+        q.setUpdateAt(now);
+        evaluationRepository.save(q);
+        return evaluationConverter.toDto(q, agent.getPublicId());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public EvaluationBatchAddResultDto batchAddEvaluations(String agentPublicId,
+                                                           EvaluationBatchCreateRequest request) {
+        Agent agent = requireAgent(agentPublicId);
+        String source = request.getSource() == null ? "file_upload" : request.getSource();
+
+        // items 内部 question 重复时后写覆盖先写，与 import 解析「只保留最后一条」规则一致
+        Map<String, EvaluationCreateRequest> merged = new LinkedHashMap<>();
+        for (EvaluationCreateRequest item : request.getItems()) {
+            merged.put(item.getQuestion().trim(), item);
+        }
+        // 批量查库中已存在的 question，避免逐条查重 N+1；重复脏数据取 id 最小一条
+        Map<String, PromptEvaluationQuestion> existingByQuestion =
+                evaluationRepository.listByAgentIdAndQuestions(agent.getId(), merged.keySet()).stream()
+                        .collect(Collectors.toMap(e -> e.getQuestion().trim(), e -> e,
+                                (a, b) -> a.getId() <= b.getId() ? a : b));
+
+        LocalDateTime now = LocalDateTime.now();
+        int inserted = 0;
+        int updated = 0;
+        for (Map.Entry<String, EvaluationCreateRequest> entry : merged.entrySet()) {
+            EvaluationCreateRequest item = entry.getValue();
+            PromptEvaluationQuestion existing = existingByQuestion.get(entry.getKey());
+            if (existing != null) {
+                // upsert 更新分支：source 保持原值，enabled 为 null 表示不修改
+                existing.setExpectedAnswer(item.getExpectedAnswer());
+                existing.setCategory(item.getCategory());
+                if (item.getEnabled() != null) existing.setEnabled(item.getEnabled());
+                existing.setUpdateAt(now);
+                evaluationRepository.updateById(existing);
+                updated++;
+            } else {
+                PromptEvaluationQuestion q = new PromptEvaluationQuestion();
+                q.setAgentId(agent.getId());
+                q.setQuestion(entry.getKey());
+                q.setExpectedAnswer(item.getExpectedAnswer());
+                q.setCategory(item.getCategory());
+                q.setSource(source);
+                q.setEnabled(item.getEnabled() == null || item.getEnabled());
+                q.setCreateAt(now);
+                q.setUpdateAt(now);
+                evaluationRepository.save(q);
+                inserted++;
+            }
+        }
+        EvaluationBatchAddResultDto result = new EvaluationBatchAddResultDto();
+        result.setTotal(request.getItems().size());
+        result.setInserted(inserted);
+        result.setUpdated(updated);
+        return result;
+    }
+
+    @Override
+    public PromptEvaluationDto updateEvaluation(Long id, EvaluationSaveRequest request) {
+        PromptEvaluationQuestion q = requireEvaluation(id);
+        // 必填/长度由 EvaluationSaveRequest 注解校验；enabled 为 null 表示不修改
+        q.setQuestion(request.getQuestion());
+        q.setExpectedAnswer(request.getExpectedAnswer());
+        q.setCategory(request.getCategory());
+        if (request.getEnabled() != null) {
+            q.setEnabled(request.getEnabled());
+        }
+        evaluationRepository.updateById(q);
+        return toEvaluationDto(q);
+    }
+
+    @Override
+    public PromptEvaluationDto setEvaluationEnabled(Long id, boolean enabled) {
+        PromptEvaluationQuestion q = requireEvaluation(id);
+        q.setEnabled(enabled);
+        evaluationRepository.updateById(q);
+        return toEvaluationDto(q);
+    }
+
+    @Override
+    public void deleteEvaluation(Long id) {
+        requireEvaluation(id);
+        evaluationRepository.removeById(id);
+    }
+
+    /** Excel/CSV 无效单元格的占位值，出现该值的行会被标记为异常行 */
+    private static final String EMPTY_PLACEHOLDER = "无内容";
+
+    @Override
+    public List<PromptQuestionImportOutputDto> parseEvaluationExcel(String agentPublicId, MultipartFile file) {
+        Agent agent = requireAgent(agentPublicId);
+        if (file == null || file.isEmpty()) throw new ApiException(400, "请上传Excel/CSV文件");
+        try {
+            List<String[]> rows = isCsvFile(file) ? readCsvRows(file) : readExcelRows(file);
+            return assembleImportRows(agent, rows);
+        } catch (ApiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ApiException(400, "文件解析失败，请确认为有效的 .xls/.xlsx/.csv 文件");
+        }
+    }
+
+    /** 文件名后缀或 Content-Type 命中 csv 即按 CSV 解析 */
+    private boolean isCsvFile(MultipartFile file) {
+        String name = file.getOriginalFilename();
+        if (name != null && name.toLowerCase().endsWith(".csv")) return true;
+        String contentType = file.getContentType();
+        return contentType != null && contentType.toLowerCase().contains("csv");
+    }
+
+    /** 逐行读首个 Sheet，转为字符串数组；空行保留 null 占位以对齐展示行号 */
+    private List<String[]> readExcelRows(MultipartFile file) throws IOException {
+        try (Workbook workbook = WorkbookFactory.create(file.getInputStream())) {
+            Sheet sheet = workbook.getSheetAt(0);
+            List<String[]> rows = new ArrayList<>();
+            for (int i = 0; i <= sheet.getLastRowNum(); i++) {
+                Row row = sheet.getRow(i);
+                if (row == null) {
+                    rows.add(null);
+                    continue;
+                }
+                String[] values = new String[Math.max(row.getLastCellNum(), 0)];
+                for (int c = 0; c < values.length; c++) {
+                    values[c] = cellToString(row.getCell(c));
+                }
+                rows.add(values);
+            }
+            return rows;
+        }
+    }
+
+    private List<String[]> readCsvRows(MultipartFile file) throws IOException {
+        return parseCsv(decodeCsvBytes(file.getBytes()));
+    }
+
+    /** 去除 UTF-8 BOM 后优先按 UTF-8 严格解码，失败回退 GBK（Excel 另存的中文 CSV 常见编码） */
+    private String decodeCsvBytes(byte[] bytes) {
+        int offset = bytes.length >= 3
+                && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF ? 3 : 0;
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes, offset, bytes.length - offset))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            return new String(bytes, offset, bytes.length - offset, Charset.forName("GBK"));
+        }
+    }
+
+    /** RFC 4180 风格解析：支持引号包裹字段、引号内逗号/换行、"" 转义；兼容 CRLF/LF */
+    private List<String[]> parseCsv(String content) {
+        List<String[]> rows = new ArrayList<>();
+        List<String> fields = new ArrayList<>();
+        StringBuilder field = new StringBuilder();
+        boolean inQuotes = false;
+        int i = 0;
+        while (i < content.length()) {
+            char ch = content.charAt(i);
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < content.length() && content.charAt(i + 1) == '"') {
+                        field.append('"');
+                        i += 2;
+                        continue;
+                    }
+                    inQuotes = false;
+                } else {
+                    field.append(ch);
+                }
+                i++;
+                continue;
+            }
+            switch (ch) {
+                case '"' -> {
+                    inQuotes = true;
+                    i++;
+                }
+                case ',' -> {
+                    fields.add(field.toString());
+                    field.setLength(0);
+                    i++;
+                }
+                // \r 直接忽略：行尾统一由 \n 收行，文件以 \r 结尾时走末尾 flush
+                case '\r' -> i++;
+                case '\n' -> {
+                    fields.add(field.toString());
+                    field.setLength(0);
+                    rows.add(fields.toArray(new String[0]));
+                    fields = new ArrayList<>();
+                    i++;
+                }
+                default -> {
+                    field.append(ch);
+                    i++;
+                }
+            }
+        }
+        // 最后一行无换行符结尾时补收
+        if (field.length() > 0 || !fields.isEmpty()) {
+            fields.add(field.toString());
+            rows.add(fields.toArray(new String[0]));
+        }
+        return rows;
+    }
+
+    /** 表头定位三列（忽略大小写、不受列顺序影响）后逐行组装 DTO，Excel/CSV 共用 */
+    private List<PromptQuestionImportOutputDto> assembleImportRows(Agent agent, List<String[]> rows) {
+        if (rows.isEmpty() || rows.get(0) == null) throw new ApiException(400, "文件内容为空，缺少表头行");
+        String[] header = rows.get(0);
+        Map<String, Integer> columns = new HashMap<>();
+        for (int c = 0; c < header.length; c++) {
+            String name = trimToNull(header[c]);
+            if (name != null) columns.put(name.toLowerCase(), c);
+        }
+        Integer questionIdx = columns.get("question");
+        Integer answerIdx = columns.get("expected_answer");
+        Integer categoryIdx = columns.get("category");
+        if (questionIdx == null || answerIdx == null || categoryIdx == null) {
+            throw new ApiException(400, "表头必须包含 question、expected_answer、category 三列");
+        }
+
+        // LinkedHashMap：相同 question 的行后写覆盖先写，天然满足「只保留最后一条」
+        Map<String, PromptQuestionImportOutputDto> byQuestion = new LinkedHashMap<>();
+        for (int i = 1; i < rows.size(); i++) {
+            String[] row = rows.get(i);
+            if (row == null) continue;
+            String question = trimToNull(fieldAt(row, questionIdx));
+            String answer = trimToNull(fieldAt(row, answerIdx));
+            String category = trimToNull(fieldAt(row, categoryIdx));
+            // 整行三列均无值的占位格式行直接跳过
+            if (question == null && answer == null && category == null) continue;
+
+            List<String> emptyColumns = new ArrayList<>();
+            PromptQuestionImportOutputDto dto = new PromptQuestionImportOutputDto();
+            dto.setAgentId(agent.getPublicId());
+            dto.setQuestion(placeholderIfNull(question, "question", emptyColumns));
+            dto.setExpectedAnswer(placeholderIfNull(answer, "expected_answer", emptyColumns));
+            dto.setCategory(placeholderIfNull(category, "category", emptyColumns));
+            dto.setRowNumber(i + 1); // 展示行号，表头为第 1 行
+            if (emptyColumns.isEmpty()) {
+                dto.setEvaluation(true);
+            } else {
+                dto.setEvaluation(false);
+                dto.setEvaluationMessage(String.join("、", emptyColumns) + "当前值不能为空");
+            }
+            byQuestion.put(dto.getQuestion(), dto);
+        }
+        return new ArrayList<>(byQuestion.values());
+    }
+
+    /** 越界列视为无值（CSV 行尾缺列时常见） */
+    private String fieldAt(String[] row, int idx) {
+        return idx < row.length ? row[idx] : null;
+    }
+
+    /** null / 空白 -> null，其余 trim 后返回 */
+    private String trimToNull(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /** 无效值用「无内容」占位，并记录空值列名用于异常行提示 */
+    private String placeholderIfNull(String value, String column, List<String> emptyColumns) {
+        if (value != null) return value;
+        emptyColumns.add(column);
+        return EMPTY_PLACEHOLDER;
+    }
+
+    /** 单元格统一转字符串：公式列读缓存结果，数值列去科学计数法，日期列转 LocalDateTime */
+    private String cellToString(Cell cell) {
+        if (cell == null) return null;
+        CellType type = cell.getCellType() == CellType.FORMULA ? cell.getCachedFormulaResultType() : cell.getCellType();
+        return switch (type) {
+            case STRING -> cell.getStringCellValue();
+            case BOOLEAN -> String.valueOf(cell.getBooleanCellValue());
+            case NUMERIC -> DateUtil.isCellDateFormatted(cell)
+                    ? cell.getLocalDateTimeCellValue().toString()
+                    : BigDecimal.valueOf(cell.getNumericCellValue()).stripTrailingZeros().toPlainString();
+            default -> null;
+        };
+    }
+
+    /** 单行回显：解析归属智能体 publicId 后转 DTO */
+    private PromptEvaluationDto toEvaluationDto(PromptEvaluationQuestion q) {
+        Agent agent = agentRepository.getById(q.getAgentId());
+        return evaluationConverter.toDto(q, agent == null ? null : agent.getPublicId());
+    }
+
+    private PromptEvaluationQuestion requireEvaluation(Long id) {
+        if (id == null) throw new ApiException(400, "评测数据 id 必填");
+        PromptEvaluationQuestion q = evaluationRepository.getById(id);
+        if (q == null) throw new ApiException(404, "评测数据不存在");
+        return q;
     }
 
     /**

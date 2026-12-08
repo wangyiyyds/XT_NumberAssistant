@@ -11,6 +11,9 @@
 --               删除 /api/menus 的 POST/PUT/DELETE 与 MenuSaveRequest/MenuConverter.toEntity；
 --               本文件同步清理历史种下的 path='/menus' 那一行（否则侧栏出现指向已删路由的死链）。
 --               菜单内容今后只改这里与 DataSeeder.seedMenus()，不再提供后台编辑入口。
+--   2026-12-07  新增提示词评测执行流水线：补录 t_prompt_golden_dataset 历史缺失 DDL（驼峰列名）；
+--               新建 t_prompt_evaluation_run（评测批次：进度/均分/通过率汇总）
+--               与 t_prompt_evaluation_result（单题结果：模型答案、评审分数/评级、评审报告原文）
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS t_admin (
@@ -93,3 +96,70 @@ SET @ddl = IF(@t_user_exists > 0 AND @idx_plan_exists = 0,
 PREPARE stmt FROM @ddl;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
+
+-- ----------------------------------------------------------------------------
+-- 提示词评测（2026-12-07）
+-- ----------------------------------------------------------------------------
+
+-- 黄金数据集（评测题目）：实体 PromptEvaluationQuestion 早已在用，此处补录历史缺失的 DDL。
+-- 注意列名是驼峰式（agentId/expectedAnswer/createAt...），与库内其他 snake_case 表不同，
+-- 实体侧靠 @TableField 显式映射，改列名必须同步改实体。
+CREATE TABLE IF NOT EXISTS t_prompt_golden_dataset (
+    id             BIGINT AUTO_INCREMENT PRIMARY KEY,
+    agentId        BIGINT      NOT NULL,
+    question       TEXT        NOT NULL,
+    expectedAnswer TEXT,
+    category       VARCHAR(64),
+    -- manual-手动录入，file_upload-Excel 导入
+    source         VARCHAR(32),
+    enabled        BOOLEAN     NOT NULL DEFAULT TRUE,
+    createAt       TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updateAt       TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_golden_agent (agentId)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 评测批次：一次「发起评测」= 一行 run + N 行 result。
+-- status: RUNNING -> COMPLETED / FAILED；completed/failed 由执行器逐题原子递增，前端据此轮询进度。
+-- average_score/pass_rate 只在 COMPLETED 时按 SCORED 题目汇总写入，其余时间为 NULL。
+CREATE TABLE IF NOT EXISTS t_prompt_evaluation_run (
+    id                 BIGINT AUTO_INCREMENT PRIMARY KEY,
+    agent_id           BIGINT      NOT NULL,
+    -- 被评测的提示词版本快照：id 指向 t_prompt.id，public_id/version_tag 冗余存储，
+    -- 保证提示词后续改版/归档后历史批次仍可展示当时的版本信息
+    prompt_id          BIGINT      NOT NULL,
+    prompt_public_id   VARCHAR(64) NOT NULL,
+    prompt_version_tag VARCHAR(64),
+    status             VARCHAR(16) NOT NULL DEFAULT 'RUNNING',
+    total              INT         NOT NULL DEFAULT 0,
+    completed          INT         NOT NULL DEFAULT 0,
+    failed             INT         NOT NULL DEFAULT 0,
+    average_score      DECIMAL(5,2) NULL,
+    pass_rate          DECIMAL(5,2) NULL,
+    error_message      TEXT        NULL,
+    started_at         TIMESTAMP   NULL DEFAULT NULL,
+    finished_at        TIMESTAMP   NULL DEFAULT NULL,
+    createAt           TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_run_agent (agent_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 单题结果：发起时按启用题目批量预插（status=PENDING），执行器逐题更新。
+-- status: PENDING -> ANSWERED -> SCORED，任一环节异常 -> FAILED（score 保持 NULL，不记 0 分）。
+-- judge_report 存评审模型输出的完整结构化 Markdown 报告，可达数 KB，用 MEDIUMTEXT。
+CREATE TABLE IF NOT EXISTS t_prompt_evaluation_result (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    run_id          BIGINT      NOT NULL,
+    question_id     BIGINT      NOT NULL,
+    -- 题目/期望答案冗余快照：黄金数据集后续修改或删除不影响历史批次回看
+    question        TEXT        NOT NULL,
+    expected_answer TEXT        NULL,
+    actual_answer   TEXT        NULL,
+    score           INT         NULL,
+    -- 评级按总分重算：优秀(>=85)/良好(70-84)/及格(55-69)/不合格(<55)，不直接信任模型输出
+    rating          VARCHAR(16) NULL,
+    judge_report    MEDIUMTEXT  NULL,
+    status          VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+    error_message   TEXT        NULL,
+    createAt        TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updateAt        TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_result_run (run_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
