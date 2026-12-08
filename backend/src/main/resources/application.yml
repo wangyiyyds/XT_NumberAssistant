@@ -43,8 +43,30 @@ app:
     expire-hours: 168
   balance:
     start: 100000
+  asr:
+    # local=JVM 内 sherpa-onnx 本地推理（默认）；remote=外部 Python 转写服务（app.video-transcription.*）
+    mode: ${ASR_MODE:local}
+    # SenseVoice 模型目录（需含 model.int8.onnx 与 tokens.txt）与 silero VAD 模型
+    model-dir: ${ASR_MODEL_DIR:./models/sherpa-onnx-sense-voice}
+    vad-model: ${ASR_VAD_MODEL:./models/silero_vad.onnx}
+    # yt-dlp / ffmpeg 可执行文件路径，留空表示从 PATH 查找
+    ytdlp-path: ${ASR_YTDLP_PATH:}
+    ffmpeg-path: ${ASR_FFMPEG_PATH:}
+    download-timeout-sec: 300
+    ffmpeg-timeout-sec: 180
+    # SenseVoice 非自回归，20 分钟音频 CPU 推理约 1-2 分钟，300s 为兜底
+    asr-timeout-sec: 300
+    # 同时进行的转写任务数，超出返回 429（对齐 Python 服务的单并发锁）
+    max-concurrent: 1
+    # yt-dlp --max-filesize（字节）与视频最长时长（秒）
+    max-download-size: 104857600
+    max-duration-sec: 1200
+    # Netscape cookies.txt 路径，抖音域名不使用；留空不传 cookies
+    cookies-file: ${ASR_COOKIES_FILE:}
+    # sherpa-onnx 推理线程数
+    num-threads: 2
   video-transcription:
-    # 本地小模型服务接收 {"url":"https://..."}，返回 {"text":"..."}；也兼容 transcript/copywriting/content 字段。
+    # mode=remote 时生效：外部转写服务接收 {"url":"https://..."}，返回 {"text":"..."}；也兼容 transcript/copywriting/content 字段。
     # 返回的原始转写会再由 spring.ai.deepseek 配置的模型做保真校对。
     url: ${VIDEO_TRANSCRIPTION_URL:http://127.0.0.1:8091/transcribe}
     api-key: ${VIDEO_TRANSCRIPTION_API_KEY:}

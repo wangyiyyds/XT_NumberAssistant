@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xianting.chat.common.ApiException;
 import com.xianting.chat.service.VideoCopywritingService;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -16,15 +17,19 @@ import org.springframework.web.client.RestClientException;
 import java.net.URI;
 import java.util.Map;
 
-/** 将视频链接发送给已配置的转写服务；应用自身不会下载或保存视频文件。 */
+/**
+ * 远程转写实现（app.asr.mode=remote）：将视频链接发送给外部 Python 转写服务；
+ * 应用自身不会下载或保存视频文件。
+ */
 @Service
-public class VideoCopywritingServiceImpl implements VideoCopywritingService {
+@ConditionalOnProperty(prefix = "app.asr", name = "mode", havingValue = "remote")
+public class RemoteVideoCopywritingServiceImpl implements VideoCopywritingService {
 
     private final String endpoint;
     private final String apiKey;
     private final ObjectMapper objectMapper;
 
-    public VideoCopywritingServiceImpl(
+    public RemoteVideoCopywritingServiceImpl(
             @Value("${app.video-transcription.url:}") String endpoint,
             @Value("${app.video-transcription.api-key:}") String apiKey,
             ObjectMapper objectMapper) {

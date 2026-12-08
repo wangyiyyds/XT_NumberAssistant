@@ -1,0 +1,16 @@
+# 只保留构建镜像需要的内容：target/*.jar 与 models/
+src/
+docs/
+data/
+.workbuddy/
+.mvn/
+mvnw
+mvnw.cmd
+pom.xml
+
+# target 下除 jar 外全部排除
+target/*
+!target/chat-backend-1.0.0.jar
+
+# 模型目录内排除测试音频（保留 model.int8.onnx / tokens.txt / silero_vad.onnx）
+models/sherpa-onnx-sense-voice/test_wavs/

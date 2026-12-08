@@ -84,6 +84,13 @@
             <groupId>org.springframework.ai</groupId>
             <artifactId>spring-ai-starter-model-deepseek</artifactId>
         </dependency>
+        <!-- sherpa-onnx Java API（社区 fat JAR，内置各平台 JNI 原生库）：
+             本地 ASR 推理，SenseVoice + silero VAD，替代外部 Python 转写服务 -->
+        <dependency>
+            <groupId>com.litongjava</groupId>
+            <artifactId>sherpa-onnx-java-api</artifactId>
+            <version>1.0.1</version>
+        </dependency>
     </dependencies>
 
     <build>
