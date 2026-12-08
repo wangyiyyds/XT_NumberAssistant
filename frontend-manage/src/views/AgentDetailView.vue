@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { fetchAgent } from '../api/agents'
@@ -13,6 +13,8 @@ import {
   updateDraft,
 } from '../api/prompts'
 import AgentFormModal from '../components/agent/AgentFormModal.vue'
+import EvaluationPanel from '../components/agent/EvaluationPanel.vue'
+import GoldenDatasetPanel from '../components/agent/GoldenDatasetPanel.vue'
 import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
 import ModalDialog from '../components/ui/ModalDialog.vue'
 import type { AgentDetail } from '../types/agent'
@@ -30,15 +32,29 @@ const departments = ref<Department[]>([])
 const loading = ref(false)
 const notFound = ref(false)
 
+// 工作区页签：提示词版本 / 评测数据 / 提示词评测
+const activeTab = ref<'prompts' | 'dataset' | 'evaluation'>('prompts')
+
 // 编辑智能体弹窗
 const editVisible = ref(false)
 
 // 新建/编辑草稿弹窗
 const draftVisible = ref(false)
 const draftEditing = ref<Prompt | null>(null)
-const draftForm = ref({ name: '', versionTag: '', description: '', content: '' })
+const draftForm = ref<{
+  name: string
+  versionTag: string
+  description: string
+  content: string
+  parentVersion?: number
+}>({ name: '', versionTag: '', description: '', content: '', parentVersion: undefined })
 const draftError = ref('')
 const draftBusy = ref(false)
+
+// 可衍生的父版本：排除正在编辑的草稿自身
+const parentOptions = computed(() =>
+  prompts.value.filter((p) => p.id !== draftEditing.value?.id),
+)
 
 // 查看正文弹窗
 const viewing = ref<PromptDetail | null>(null)
@@ -79,7 +95,13 @@ function openEditAgent(): void {
 
 function openCreateDraft(): void {
   draftEditing.value = null
-  draftForm.value = { name: '', versionTag: '', description: '', content: '' }
+  draftForm.value = {
+    name: '',
+    versionTag: '',
+    description: '',
+    content: '',
+    parentVersion: prompts.value.find((p) => p.status === 'ACTIVE')?.version,
+  }
   draftError.value = ''
   draftVisible.value = true
 }
@@ -93,11 +115,24 @@ async function openEditDraft(p: Prompt): Promise<void> {
       versionTag: detail.versionTag ?? '',
       description: detail.description ?? '',
       content: detail.content ?? '',
+      parentVersion: detail.parentVersion,
     }
     draftError.value = ''
     draftVisible.value = true
   } catch (e) {
     toastError(e, '加载版本详情失败')
+  }
+}
+
+async function onParentVersionChange(version?: number): Promise<void> {
+  if (version == null) return
+  const p = prompts.value.find((item) => item.version === version)
+  if (!p) return
+  try {
+    const detail = await fetchPrompt(p.id)
+    draftForm.value.content = detail.content ?? ''
+  } catch (e) {
+    toastError(e, '加载父版本正文失败')
   }
 }
 
@@ -114,6 +149,7 @@ async function saveDraft(): Promise<void> {
       versionTag: draftForm.value.versionTag.trim() || undefined,
       description: draftForm.value.description.trim() || undefined,
       content: draftForm.value.content,
+      parentVersion: draftForm.value.parentVersion,
     }
     if (draftEditing.value) {
       await updateDraft(draftEditing.value.id, body)
@@ -222,64 +258,101 @@ function fmtTime(iso?: string): string {
     </div>
 
     <div class="panel">
-      <div class="panel-head">
-        <h2>提示词版本（共 {{ prompts.length }} 个）</h2>
-        <button type="button" class="btn btn-primary btn-sm" @click="openCreateDraft">新建版本</button>
+      <div class="ws-tabs">
+        <button
+          type="button"
+          class="ws-tab"
+          :class="{ active: activeTab === 'prompts' }"
+          @click="activeTab = 'prompts'"
+        >
+          提示词版本（{{ prompts.length }}）
+        </button>
+        <button
+          type="button"
+          class="ws-tab"
+          :class="{ active: activeTab === 'dataset' }"
+          @click="activeTab = 'dataset'"
+        >
+          评测数据（Golden Dataset）
+        </button>
+        <button
+          type="button"
+          class="ws-tab"
+          :class="{ active: activeTab === 'evaluation' }"
+          @click="activeTab = 'evaluation'"
+        >
+          提示词评测
+        </button>
       </div>
 
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>版本</th>
-            <th>名称</th>
-            <th>状态</th>
-            <th>血缘</th>
-            <th>更新人</th>
-            <th>创建时间</th>
-            <th>发布时间</th>
-            <th class="ta-right">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="p in prompts" :key="p.id">
-            <td>
-              v{{ p.version }}
-              <span v-if="p.versionTag" class="tag ver-tag">{{ p.versionTag }}</span>
-            </td>
-            <td class="dim">{{ p.name || '—' }}</td>
-            <td><span :class="statusClass(p.status)">{{ statusText(p.status) }}</span></td>
-            <td class="faint">{{ p.parentVersion != null ? `基于 v${p.parentVersion}` : '首版' }}</td>
-            <td class="faint">{{ p.updatedBy || p.createdBy || '—' }}</td>
-            <td class="faint">{{ fmtTime(p.createdAt) }}</td>
-            <td class="faint">{{ fmtTime(p.publishedAt) }}</td>
-            <td>
-              <div class="cell-actions">
-                <button type="button" class="btn btn-sm" @click="viewVersion(p)">查看</button>
-                <button v-if="p.status === 'DRAFT'" type="button" class="btn btn-sm" @click="openEditDraft(p)">
-                  编辑
-                </button>
-                <button
-                  v-if="p.status === 'DRAFT'"
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  @click="confirming = { type: 'publish', prompt: p }"
-                >
-                  发布
-                </button>
-                <button
-                  v-if="p.status === 'ARCHIVED'"
-                  type="button"
-                  class="btn btn-sm"
-                  @click="confirming = { type: 'rollback', prompt: p }"
-                >
-                  回滚
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-if="!loading && !prompts.length" class="empty-state">暂无提示词版本，点击右上角新建</p>
+      <GoldenDatasetPanel v-if="activeTab === 'dataset'" :agent-id="agentId" />
+
+      <EvaluationPanel
+        v-else-if="activeTab === 'evaluation'"
+        :agent-id="agentId"
+        :prompts="prompts"
+      />
+
+      <template v-else>
+        <div class="panel-head">
+          <h2>提示词版本（共 {{ prompts.length }} 个）</h2>
+          <button type="button" class="btn btn-primary btn-sm" @click="openCreateDraft">新建版本</button>
+        </div>
+
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>版本</th>
+              <th>名称</th>
+              <th>状态</th>
+              <th>血缘</th>
+              <th>更新人</th>
+              <th>创建时间</th>
+              <th>发布时间</th>
+              <th class="ta-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in prompts" :key="p.id">
+              <td>
+                v{{ p.version }}
+                <span v-if="p.versionTag" class="tag ver-tag">{{ p.versionTag }}</span>
+              </td>
+              <td class="dim">{{ p.name || '—' }}</td>
+              <td><span :class="statusClass(p.status)">{{ statusText(p.status) }}</span></td>
+              <td class="faint">{{ p.parentVersion != null ? `基于 v${p.parentVersion}` : '首版' }}</td>
+              <td class="faint">{{ p.updatedBy || p.createdBy || '—' }}</td>
+              <td class="faint">{{ fmtTime(p.createdAt) }}</td>
+              <td class="faint">{{ fmtTime(p.publishedAt) }}</td>
+              <td>
+                <div class="cell-actions">
+                  <button type="button" class="btn btn-sm" @click="viewVersion(p)">查看</button>
+                  <button v-if="p.status === 'DRAFT'" type="button" class="btn btn-sm" @click="openEditDraft(p)">
+                    编辑
+                  </button>
+                  <button
+                    v-if="p.status === 'DRAFT'"
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    @click="confirming = { type: 'publish', prompt: p }"
+                  >
+                    发布
+                  </button>
+                  <button
+                    v-if="p.status === 'ARCHIVED'"
+                    type="button"
+                    class="btn btn-sm"
+                    @click="confirming = { type: 'rollback', prompt: p }"
+                  >
+                    回滚
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-if="!loading && !prompts.length" class="empty-state">暂无提示词版本，点击右上角新建</p>
+      </template>
     </div>
 
     <AgentFormModal
@@ -309,6 +382,23 @@ function fmtTime(iso?: string): string {
       <div class="form-item">
         <label>版本说明</label>
         <input v-model="draftForm.description" type="text" placeholder="这次改了什么" />
+      </div>
+      <div class="form-item">
+        <label>衍生版本</label>
+        <el-select
+          v-model="draftForm.parentVersion"
+          placeholder="选择基于哪个版本衍生（可不选，表示首版）"
+          clearable
+          style="width: 100%"
+          @change="onParentVersionChange"
+        >
+          <el-option
+            v-for="p in parentOptions"
+            :key="p.id"
+            :label="`v${p.version}${p.versionTag ? `（${p.versionTag}）` : ''} · ${statusText(p.status)}`"
+            :value="p.version"
+          />
+        </el-select>
       </div>
       <div class="form-item">
         <label>提示词正文（作为 system prompt 提交给大模型）<span class="req">*</span></label>
@@ -348,6 +438,34 @@ function fmtTime(iso?: string): string {
 </template>
 
 <style scoped>
+.ws-tabs {
+  display: flex;
+  gap: 24px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.ws-tab {
+  padding: 10px 2px;
+  margin-bottom: -1px;
+  border: none;
+  border-bottom: 3px solid transparent;
+  background: none;
+  color: #5f6f85;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.ws-tab:hover {
+  color: var(--accent);
+}
+
+.ws-tab.active {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+  font-weight: 500;
+}
+
 .back-link {
   color: var(--text-faint);
   font-size: 14px;

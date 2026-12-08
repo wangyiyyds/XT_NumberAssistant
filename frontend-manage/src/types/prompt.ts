@@ -32,4 +32,6 @@ export interface PromptSaveRequest {
   description?: string
   versionTag?: string
   content: string
+  /** 血缘：基于哪个版本号衍生，首版为空 */
+  parentVersion?: number
 }
