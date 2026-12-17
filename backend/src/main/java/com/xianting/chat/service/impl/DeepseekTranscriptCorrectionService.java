@@ -17,7 +17,7 @@ public class DeepseekTranscriptCorrectionService implements TranscriptCorrection
     private static final int MAX_CHUNK_LENGTH = 6_000;
     private static final String SYSTEM_PROMPT = """
             你是中文语音识别文本的校对助手。请只校对用户提供的原始转写内容。
-
+            请参考以下文档回答用户问题:
             规则：
             1. 仅修正明显的同音字、错别字、漏字，补充合理的中文标点与自然分段；
             2. 必须保留原意、事实、数字、专有名词和口语表达；

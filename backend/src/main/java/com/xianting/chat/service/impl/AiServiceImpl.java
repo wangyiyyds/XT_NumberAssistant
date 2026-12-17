@@ -1,10 +1,13 @@
 package com.xianting.chat.service.impl;
 
+import com.xianting.chat.dto.KnowledgeQueryResult;
+import com.xianting.chat.dto.RetrievedSource;
 import com.xianting.chat.entity.Agent;
 import com.xianting.chat.entity.Message;
 import com.xianting.chat.entity.Prompt;
 import com.xianting.chat.repository.PromptRepository;
 import com.xianting.chat.service.AiService;
+import com.xianting.chat.service.KnowledgeRetrievalService;
 import com.xianting.chat.service.TranscriptCorrectionService;
 import com.xianting.chat.service.VideoCopywritingService;
 import lombok.extern.slf4j.Slf4j;
@@ -20,6 +23,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * AiService 默认实现：人设优先取该 Agent 在 t_prompt 的 ACTIVE 版本 content，
@@ -41,14 +45,16 @@ public class AiServiceImpl implements AiService {
     private final PromptRepository promptRepository;
     private final VideoCopywritingService videoCopywritingService;
     private final TranscriptCorrectionService transcriptCorrectionService;
+    private final KnowledgeRetrievalService knowledgeRetrievalService;
 
     public AiServiceImpl(ChatClient.Builder builder, PromptRepository promptRepository,
                          VideoCopywritingService videoCopywritingService,
-                         TranscriptCorrectionService transcriptCorrectionService) {
+                         TranscriptCorrectionService transcriptCorrectionService,KnowledgeRetrievalService _knowledgeRetrievalService) {
         this.chatClient = builder.build();
         this.promptRepository = promptRepository;
         this.videoCopywritingService = videoCopywritingService;
         this.transcriptCorrectionService = transcriptCorrectionService;
+        this.knowledgeRetrievalService=_knowledgeRetrievalService;
     }
 
     @Override
@@ -72,6 +78,16 @@ public class AiServiceImpl implements AiService {
         } else {
             system = "你是「" + agent.getName() + "」，请用专业、友好的中文回答用户问题。";
             log.debug("agent={} 无 ACTIVE prompt 且无 instructions，使用通用兜底", agent.getPublicId());
+        }
+
+        //获得知识库chunk然后拼接到system
+        KnowledgeQueryResult knowledgeResult = knowledgeRetrievalService.query(userText, agent.getId());
+        String chunkString = knowledgeResult.getSources().stream()
+                .map(RetrievedSource::getContent)
+                .filter(StringUtils::hasText)
+                .collect(Collectors.joining("\n\n"));
+        if(!chunkString.isEmpty()){
+            system+=("\n\n参考一下资料回答用户问题："+chunkString);
         }
         // 实体 Message -> spring-ai 消息类型；按 id 升序取最近 HISTORY_WINDOW 条
         //  处理历史记录
